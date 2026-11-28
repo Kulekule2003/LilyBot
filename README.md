@@ -1,4 +1,4 @@
-# LilyBot
+# Lily(Local Intelligence LibrarY)Bot
 
 Lily is a local document assistant. It indexes PDF, Markdown, and text files, then answers questions using those documents and a local language model.
 
