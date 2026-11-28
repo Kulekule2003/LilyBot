@@ -1,0 +1,19 @@
+# Downloaded language and embedding models
+/models/
+*.gguf
+
+# Local project documents and generated indexes
+/projects/
+/rag_index/
+**/rag_index/
+
+# Python bytecode and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build output
+/.dist/
+/build/
+/dist/
