@@ -1,0 +1,9 @@
+numpy
+fastembed
+huggingface-hub
+pypdf
+# Qt 6.8 supports the Python 3.9 runtime used by the current local setup.
+PySide6<6.9
+# Prebuilt CPU wheel (avoids compiling). Install with:
+#   pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+llama-cpp-python
