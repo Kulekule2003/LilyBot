@@ -21,6 +21,8 @@ Repeated recoverable PDF character-map warnings are summarized per file; other P
 
 The Qt chat keeps recent conversation turns in the current session, streams answers, shows cited sources in expandable lists, displays an elapsed response timer, and estimates context-window usage for the selected model. Older turns are trimmed when the model's context budget gets tight.
 
+Each Qt chat question appends detailed stage timings, token counts, and generation speed to `performance.csv` in the repository root.
+
 ## Command line
 
 The existing command-line workflows remain available:

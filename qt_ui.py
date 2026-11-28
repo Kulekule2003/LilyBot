@@ -14,6 +14,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtWidgets import QApplication
 
 import rag
+from performance import PerformanceLogError, QuestionPerformance, append_performance_record
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -163,6 +164,7 @@ class AnswerWorker(QThread):
     sourcesReady = Signal(object)
     contextReady = Signal(int, int)
     engineReady = Signal(object, object)
+    performanceLogFailed = Signal(str)
     completed = Signal(int, int)
     failed = Signal(str, str)
 
@@ -178,21 +180,37 @@ class AnswerWorker(QThread):
 
     def run(self):
         stage = "preparing the answer"
+        performance = QuestionPerformance(
+            self.model_id,
+            embedding_model_reused=self.embedder is not None,
+            language_model_reused=self.llm is not None,
+        )
+        failure = None
+        used = None
+        capacity = MODEL_CATALOG[self.model_id]["context"]
         try:
             if self.embedder is None:
                 stage = "loading the document search model"
                 self.stageChanged.emit("Loading document search…")
+                performance.start("embedding_model_load")
                 self.embedder = rag.get_embedder()
+                performance.stop("embedding_model_load")
             if self.llm is None:
                 stage = "loading the language model"
                 self.stageChanged.emit("Loading language model…")
                 model = MODEL_CATALOG[self.model_id]
+                performance.start("language_model_load")
                 self.llm = rag.get_llm(model_file=model["file"], context_size=model["context"])
+                performance.stop("language_model_load")
             self.engineReady.emit(self.embedder, self.llm)
 
             stage = "searching the project documents"
             self.stageChanged.emit("Searching project documents…")
+            performance.start("retrieval")
             hits = rag.retrieve(self.question, self.embedder, self.index, self.chunks)
+            performance.stop("retrieval")
+
+            performance.start("context_assembly")
             context = "\n\n".join(
                 f"[{number}] (source: {chunk['source']})\n{chunk['text']}"
                 for number, (chunk, _) in enumerate(hits, start=1)
@@ -207,31 +225,66 @@ class AnswerWorker(QThread):
                 for chunk, score in hits
             ]
             self.sourcesReady.emit(sources)
-            capacity = MODEL_CATALOG[self.model_id]["context"]
+            performance.stop("context_assembly")
+
+            performance.start("prompt_build")
             messages = rag.build_chat_messages(
                 self.question, context, self.history, self.llm, capacity
             )
+            performance.stop("prompt_build")
             stage = "counting prompt tokens"
+            performance.start("prompt_tokenization")
             prompt_tokens = rag.count_chat_tokens(self.llm, messages)
+            performance.stop("prompt_tokenization")
+            performance.set_value("prompt_tokens", prompt_tokens)
             self.contextReady.emit(prompt_tokens, capacity)
 
             stage = "generating the answer"
             self.stageChanged.emit("Generating answer…")
             answer_parts = []
+            first_token_seen = False
+            performance.start("generation")
             for part in self.llm.create_chat_completion(
                 messages=messages, temperature=0.2, max_tokens=rag.MAX_NEW_TOKENS, stream=True
             ):
                 delta = part["choices"][0]["delta"].get("content")
                 if delta:
+                    if not first_token_seen:
+                        performance.mark_first_token()
+                        first_token_seen = True
                     answer_parts.append(delta)
                     self.deltaReady.emit(delta)
+            performance.stop("generation")
 
+            performance.start("completion_token_count")
+            answer_text = "".join(answer_parts)
+            output_tokens = len(self.llm.tokenize(answer_text.encode("utf-8"), add_bos=False))
             used = rag.count_chat_tokens(
-                self.llm, messages + [{"role": "assistant", "content": "".join(answer_parts)}]
+                self.llm, messages + [{"role": "assistant", "content": answer_text}]
             )
-            self.completed.emit(used, capacity)
+            performance.stop("completion_token_count")
+            performance.set_value("output_tokens", output_tokens)
         except (Exception, SystemExit) as exc:
-            self.failed.emit(stage, str(exc))
+            failure = exc
+
+        record = performance.record(
+            status="failed" if failure else "completed",
+            error=str(failure) if failure else "",
+        )
+        try:
+            append_performance_record(record)
+        except PerformanceLogError as exc:
+            if failure:
+                failure = RuntimeError(f"{failure}; performance CSV could not be written: {exc}")
+            else:
+                self.completed.emit(used, capacity)
+                self.performanceLogFailed.emit(str(exc))
+                return
+
+        if failure:
+            self.failed.emit(stage, str(failure))
+        else:
+            self.completed.emit(used, capacity)
 
 
 class LilyBackend(QObject):
@@ -562,6 +615,7 @@ class LilyBackend(QObject):
         )
         self._answer_worker.stageChanged.connect(self._set_status)
         self._answer_worker.engineReady.connect(self._save_engine)
+        self._answer_worker.performanceLogFailed.connect(self._performance_log_failed)
         self._answer_worker.deltaReady.connect(self._append_delta)
         self._answer_worker.sourcesReady.connect(self._set_sources)
         self._answer_worker.contextReady.connect(self._set_context)
@@ -594,6 +648,10 @@ class LilyBackend(QObject):
         self._set_context(used, capacity)
         self._set_busy(False)
         self._set_status(f"Finished · approximately {used:,} of {capacity:,} context tokens")
+
+    @Slot(str)
+    def _performance_log_failed(self, error):
+        self._set_status(f"Answer finished, but performance CSV could not be saved: {error}")
 
     @Slot(str, str)
     def _answer_failed(self, stage, error):

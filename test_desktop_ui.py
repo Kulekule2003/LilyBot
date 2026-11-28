@@ -1,3 +1,4 @@
+import csv
 import contextlib
 import io
 import logging
@@ -7,6 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import performance
+import qt_ui
 import rag
 import ui
 
@@ -15,6 +18,14 @@ class FakeEmbedder:
     def embed(self, texts):
         for _ in texts:
             yield np.array([1.0, 0.0], dtype=np.float32)
+
+
+class FakeLlm:
+    def create_chat_completion(self, **kwargs):
+        yield {"choices": [{"delta": {"content": "answer"}}]}
+
+    def tokenize(self, text, add_bos=True):
+        return list(text)
 
 
 class MemoryResponse(io.BytesIO):
@@ -104,6 +115,52 @@ class ModelDownloadTests(unittest.TestCase):
 
             self.assertFalse(destination.exists())
             self.assertFalse(destination.with_name("model.gguf.part").exists())
+
+
+class PerformanceLoggingTests(unittest.TestCase):
+    def test_answer_worker_writes_stage_timings_to_csv(self):
+        with tempfile.TemporaryDirectory() as temp:
+            performance_file = Path(temp) / "performance.csv"
+            worker = qt_ui.AnswerWorker(
+                "question",
+                np.array([[1.0, 0.0]], dtype=np.float32),
+                [{"source": "notes.pdf", "text": "relevant text"}],
+                "qwen-3b",
+                [],
+                embedder=FakeEmbedder(),
+                llm=FakeLlm(),
+            )
+            with patch.object(performance, "PERFORMANCE_CSV", performance_file):
+                with patch.object(
+                    rag,
+                    "retrieve",
+                    return_value=[
+                        ({"source": "notes.pdf", "text": "relevant text"}, 0.9)
+                    ],
+                ):
+                    with patch.object(
+                        rag,
+                        "build_chat_messages",
+                        return_value=[{"role": "user", "content": "question"}],
+                    ):
+                        with patch.object(rag, "count_chat_tokens", return_value=4):
+                            worker.run()
+
+            with performance_file.open(newline="", encoding="utf-8") as source:
+                rows = list(csv.DictReader(source))
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "completed")
+        self.assertEqual(rows[0]["model_id"], "qwen-3b")
+        self.assertEqual(rows[0]["prompt_tokens"], "4")
+        self.assertEqual(rows[0]["output_tokens"], str(len("answer")))
+        self.assertEqual(rows[0]["embedding_model_reused"], "True")
+        self.assertEqual(rows[0]["language_model_reused"], "True")
+        self.assertTrue(float(rows[0]["retrieval_seconds"]) >= 0)
+        self.assertTrue(float(rows[0]["generation_seconds"]) >= 0)
+        self.assertTrue(float(rows[0]["time_to_first_token_seconds"]) >= 0)
+        self.assertTrue(float(rows[0]["generation_tokens_per_second"]) > 0)
+        self.assertTrue(float(rows[0]["total_seconds"]) >= 0)
 
 
 if __name__ == "__main__":
