@@ -118,6 +118,31 @@ class ModelDownloadTests(unittest.TestCase):
 
 
 class PerformanceLoggingTests(unittest.TestCase):
+    def test_existing_performance_csv_is_migrated_with_build_column(self):
+        with tempfile.TemporaryDirectory() as temp:
+            performance_file = Path(temp) / "performance.csv"
+            previous_fields = [
+                field for field in performance.PERFORMANCE_FIELDS if field != "build"
+            ]
+            with performance_file.open("w", newline="", encoding="utf-8") as output:
+                writer = csv.DictWriter(output, fieldnames=previous_fields)
+                writer.writeheader()
+                writer.writerow({"timestamp_utc": "old-run", "model_id": "qwen-3b"})
+
+            record = performance.QuestionPerformance(
+                "qwen-3b", "vulkan", True, True
+            ).record("completed")
+            with patch.object(performance, "PERFORMANCE_CSV", performance_file):
+                performance.append_performance_record(record)
+
+            with performance_file.open(newline="", encoding="utf-8") as source:
+                rows = list(csv.DictReader(source))
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["timestamp_utc"], "old-run")
+        self.assertEqual(rows[0]["build"], "")
+        self.assertEqual(rows[1]["build"], "vulkan")
+
     def test_answer_worker_writes_stage_timings_to_csv(self):
         with tempfile.TemporaryDirectory() as temp:
             performance_file = Path(temp) / "performance.csv"
@@ -151,6 +176,7 @@ class PerformanceLoggingTests(unittest.TestCase):
 
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], "completed")
+        self.assertEqual(rows[0]["build"], "cpu")
         self.assertEqual(rows[0]["model_id"], "qwen-3b")
         self.assertEqual(rows[0]["prompt_tokens"], "4")
         self.assertEqual(rows[0]["output_tokens"], str(len("answer")))
@@ -161,6 +187,40 @@ class PerformanceLoggingTests(unittest.TestCase):
         self.assertTrue(float(rows[0]["time_to_first_token_seconds"]) >= 0)
         self.assertTrue(float(rows[0]["generation_tokens_per_second"]) > 0)
         self.assertTrue(float(rows[0]["total_seconds"]) >= 0)
+
+    def test_vulkan_build_requests_gpu_layer_offload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            worker = qt_ui.AnswerWorker(
+                "question",
+                np.array([[1.0, 0.0]], dtype=np.float32),
+                [{"source": "notes.pdf", "text": "relevant text"}],
+                "qwen-3b",
+                [],
+                embedder=FakeEmbedder(),
+                build_id="vulkan",
+            )
+            with patch.object(performance, "PERFORMANCE_CSV", Path(temp) / "performance.csv"):
+                with patch.object(
+                    rag,
+                    "get_llm",
+                    return_value=FakeLlm(),
+                ) as get_llm:
+                    with patch.object(
+                        rag,
+                        "retrieve",
+                        return_value=[
+                            ({"source": "notes.pdf", "text": "relevant text"}, 0.9)
+                        ],
+                    ):
+                        with patch.object(
+                            rag,
+                            "build_chat_messages",
+                            return_value=[{"role": "user", "content": "question"}],
+                        ):
+                            with patch.object(rag, "count_chat_tokens", return_value=4):
+                                worker.run()
+
+            self.assertEqual(get_llm.call_args.kwargs["n_gpu_layers"], -1)
 
 
 if __name__ == "__main__":

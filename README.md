@@ -4,12 +4,14 @@ Lily is a local document assistant. It indexes PDF, Markdown, and text files, th
 
 ## Desktop app
 
-Install the Python dependencies into the Python 3.9 environment, then launch the new Qt Quick desktop UI:
+Keep the existing Python 3.9 environment as the CPU build, create an isolated Vulkan environment, then launch the Qt Quick desktop UI:
 
 ```powershell
-py -3.9 -m pip install -r requirements.txt
-py -3.9 qt_ui.py
+.\builds\setup.ps1
+.\builds\run.ps1
 ```
+
+Use the build selector in the chat header to switch between CPU and Vulkan. Lily restarts under the selected environment; the selected build is used for model inference. The Vulkan environment requests GPU layer offload. Vulkan support and speed depend on the installed Intel driver and GPU; compare completed runs in the root `performance.csv`, which records the build name alongside each question's timings. Run `builds\setup.ps1` once to install the Vulkan environment; the CPU option uses the Python 3.9 environment already used by Lily.
 
 The earlier Tkinter interface is still available with `python ui.py` while the Qt interface is being refined.
 

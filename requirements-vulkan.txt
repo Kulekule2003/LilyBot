@@ -1,0 +1,5 @@
+numpy
+fastembed
+huggingface-hub
+pypdf
+PySide6<6.9

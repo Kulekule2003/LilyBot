@@ -9,6 +9,7 @@ from pathlib import Path
 PERFORMANCE_CSV = Path(__file__).resolve().parent / "performance.csv"
 PERFORMANCE_FIELDS = (
     "timestamp_utc",
+    "build",
     "model_id",
     "status",
     "error",
@@ -35,8 +36,9 @@ class PerformanceLogError(Exception):
 
 
 class QuestionPerformance:
-    def __init__(self, model_id, embedding_model_reused, language_model_reused):
+    def __init__(self, model_id, build, embedding_model_reused, language_model_reused):
         self.model_id = model_id
+        self.build = build
         self._started = time.perf_counter()
         self._timers = {}
         self._values = {
@@ -90,6 +92,7 @@ class QuestionPerformance:
             )
         return {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "build": self.build,
             "model_id": self.model_id,
             "status": status,
             "error": error,
@@ -100,6 +103,24 @@ class QuestionPerformance:
 
 def append_performance_record(record):
     try:
+        if PERFORMANCE_CSV.is_file() and PERFORMANCE_CSV.stat().st_size:
+            with PERFORMANCE_CSV.open("r", newline="", encoding="utf-8") as source:
+                reader = csv.DictReader(source)
+                if reader.fieldnames != list(PERFORMANCE_FIELDS):
+                    rows = [
+                        {field: row.get(field, "") for field in PERFORMANCE_FIELDS}
+                        for row in reader
+                    ]
+                else:
+                    rows = None
+            if rows is not None:
+                temporary = PERFORMANCE_CSV.with_name(PERFORMANCE_CSV.name + ".tmp")
+                with temporary.open("w", newline="", encoding="utf-8") as output:
+                    writer = csv.DictWriter(output, fieldnames=PERFORMANCE_FIELDS)
+                    writer.writeheader()
+                    writer.writerows(rows)
+                os.replace(temporary, PERFORMANCE_CSV)
+
         with PERFORMANCE_CSV.open("a", newline="", encoding="utf-8") as output:
             writer = csv.DictWriter(output, fieldnames=PERFORMANCE_FIELDS)
             if os.fstat(output.fileno()).st_size == 0:

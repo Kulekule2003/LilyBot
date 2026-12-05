@@ -212,7 +212,7 @@ def retrieve(question, embedder, embs, chunks, k=TOP_K):
 
 
 # ------------------------------ generation --------------------------------
-def get_llm(threads=None, model_file=LLM_FILE, context_size=N_CTX):
+def get_llm(threads=None, model_file=LLM_FILE, context_size=N_CTX, n_gpu_layers=0):
     from llama_cpp import Llama
     model_path = MODELS_DIR / "llm" / model_file
     if not model_path.exists():
@@ -221,6 +221,7 @@ def get_llm(threads=None, model_file=LLM_FILE, context_size=N_CTX):
         model_path=str(model_path),
         n_ctx=context_size,
         n_threads=threads or max(1, (os.cpu_count() or 2) // 2),  # ~physical cores
+        n_gpu_layers=n_gpu_layers,
         verbose=False,
     )
 

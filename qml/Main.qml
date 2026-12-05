@@ -105,6 +105,25 @@ ApplicationWindow {
             Item { Layout.fillWidth: true }
 
             ComboBox {
+                id: buildSelector
+                visible: backend.screen === "chat"
+                Layout.preferredWidth: 120
+                model: backend.availableBuilds
+                textRole: "name"
+                currentIndex: {
+                    for (let i = 0; i < backend.availableBuilds.length; ++i) {
+                        if (backend.availableBuilds[i].id === backend.activeBuildId)
+                            return i
+                    }
+                    return 0
+                }
+                onActivated: index => {
+                    if (index >= 0)
+                        backend.setBuild(backend.availableBuilds[index].id)
+                }
+            }
+
+            ComboBox {
                 id: modelSelector
                 visible: backend.screen === "chat"
                 Layout.preferredWidth: 280

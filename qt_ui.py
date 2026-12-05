@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """PySide6 / Qt Quick desktop interface for Lily."""
+import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import urllib.request
@@ -11,13 +13,16 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Property, QThread, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtQml import QQmlApplicationEngine
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 import rag
 from performance import PerformanceLogError, QuestionPerformance, append_performance_record
 
 
 APP_DIR = Path(__file__).resolve().parent
+BUILDS_DIR = APP_DIR / "builds"
+BUILD_NAMES = {"cpu": "CPU", "vulkan": "Vulkan"}
+ACTIVE_BUILD_ID = "cpu"
 CONFIG_DIR = Path.home() / ".lilyagent"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 if "RAG_MODELS_DIR" not in os.environ:
@@ -51,6 +56,36 @@ MODEL_CATALOG = {
 }
 EMBEDDING_DOWNLOAD = 130_000_000
 SUPPORTED_SUFFIXES = {".pdf", ".md", ".txt"}
+
+
+def _build_python(build_id):
+    return BUILDS_DIR / build_id / ".venv" / "Scripts" / "python.exe"
+
+
+def _available_builds():
+    builds = [{"id": "cpu", "name": BUILD_NAMES["cpu"]}]
+    if _vulkan_build_ready():
+        builds.append({"id": "vulkan", "name": BUILD_NAMES["vulkan"]})
+    return builds
+
+
+def _vulkan_build_ready():
+    return (
+        _build_python("vulkan").is_file()
+        and (BUILDS_DIR / "vulkan" / ".ready").is_file()
+    )
+
+
+def _selected_build_python(build_id, config):
+    if build_id == "vulkan":
+        return _build_python(build_id) if _vulkan_build_ready() else None
+    if build_id == "cpu":
+        saved_python = config.get("cpu_python")
+        if saved_python and Path(saved_python).is_file():
+            return Path(saved_python)
+        if "builds\\vulkan\\.venv" not in str(Path(sys.executable)).lower():
+            return Path(sys.executable)
+    return None
 
 
 def _download_model_file(repo, filename, destination, progress):
@@ -168,7 +203,10 @@ class AnswerWorker(QThread):
     completed = Signal(int, int)
     failed = Signal(str, str)
 
-    def __init__(self, question, index, chunks, model_id, history, embedder=None, llm=None):
+    def __init__(
+        self, question, index, chunks, model_id, history, embedder=None, llm=None,
+        build_id="cpu",
+    ):
         super().__init__()
         self.question = question
         self.index = index
@@ -177,11 +215,13 @@ class AnswerWorker(QThread):
         self.history = history
         self.embedder = embedder
         self.llm = llm
+        self.build_id = build_id
 
     def run(self):
         stage = "preparing the answer"
         performance = QuestionPerformance(
             self.model_id,
+            self.build_id,
             embedding_model_reused=self.embedder is not None,
             language_model_reused=self.llm is not None,
         )
@@ -200,7 +240,11 @@ class AnswerWorker(QThread):
                 self.stageChanged.emit("Loading language model…")
                 model = MODEL_CATALOG[self.model_id]
                 performance.start("language_model_load")
-                self.llm = rag.get_llm(model_file=model["file"], context_size=model["context"])
+                self.llm = rag.get_llm(
+                    model_file=model["file"],
+                    context_size=model["context"],
+                    n_gpu_layers=-1 if self.build_id == "vulkan" else 0,
+                )
                 performance.stop("language_model_load")
             self.engineReady.emit(self.embedder, self.llm)
 
@@ -296,12 +340,14 @@ class LilyBackend(QObject):
     messagesChanged = Signal()
     modelsChanged = Signal()
     modelChanged = Signal()
+    buildChanged = Signal()
     contextChanged = Signal()
     selectedFilesChanged = Signal()
 
     def __init__(self):
         super().__init__()
         self.config = _read_config()
+        self._build_id = ACTIVE_BUILD_ID
         self._screen = "models"
         self._return_screen = "project"
         self._project_path = ""
@@ -421,6 +467,14 @@ class LilyBackend(QObject):
     @Property(str, notify=modelChanged)
     def activeModelId(self):
         return self._active_model_id
+
+    @Property("QVariantList", notify=buildChanged)
+    def availableBuilds(self):
+        return _available_builds()
+
+    @Property(str, notify=buildChanged)
+    def activeBuildId(self):
+        return self._build_id
 
     @Property(int, notify=contextChanged)
     def contextUsed(self):
@@ -590,6 +644,36 @@ class LilyBackend(QObject):
             self.contextChanged.emit()
 
     @Slot(str)
+    def setBuild(self, build_id):
+        if build_id not in BUILD_NAMES or build_id == self._build_id or self._busy:
+            return
+        target_python = _selected_build_python(build_id, self.config)
+        if target_python is None:
+            self._set_status("That build is not installed. Run builds\\setup.ps1 first.")
+            return
+
+        self.config["build"] = build_id
+        if build_id == "cpu":
+            self.config["cpu_python"] = str(target_python)
+        _save_config(self.config)
+        try:
+            subprocess.Popen(
+                [
+                    str(target_python),
+                    str(APP_DIR / "qt_ui.py"),
+                    "--build",
+                    build_id,
+                ],
+                cwd=str(APP_DIR),
+            )
+        except OSError as exc:
+            self.config["build"] = self._build_id
+            _save_config(self.config)
+            self._set_status(f"Could not start the {BUILD_NAMES[build_id]} build: {exc}")
+            return
+        QApplication.instance().quit()
+
+    @Slot(str)
     def ask(self, question):
         question = question.strip()
         if not question or self._busy or self._index is None or self._chunks is None:
@@ -611,7 +695,7 @@ class LilyBackend(QObject):
         ]
         self._answer_worker = AnswerWorker(
             question, self._index, self._chunks, self._active_model_id, history,
-            self._embedder, self._llm,
+            self._embedder, self._llm, self._build_id,
         )
         self._answer_worker.stageChanged.connect(self._set_status)
         self._answer_worker.engineReady.connect(self._save_engine)
@@ -666,6 +750,48 @@ class LilyBackend(QObject):
 
 
 def main():
+    global ACTIVE_BUILD_ID
+
+    parser = argparse.ArgumentParser(description="Lily local document assistant")
+    parser.add_argument("--build", choices=tuple(BUILD_NAMES))
+    args = parser.parse_args()
+    config = _read_config()
+    build_id = args.build or config.get("build", "cpu")
+    if build_id not in BUILD_NAMES:
+        build_id = "cpu"
+    target_python = _selected_build_python(build_id, config)
+    if target_python is None:
+        app = QApplication(sys.argv)
+        QMessageBox.critical(
+            None,
+            "Lily build unavailable",
+            "The selected build is not installed. Run builds\\setup.ps1 first.",
+        )
+        return 2
+
+    if build_id == "cpu":
+        config["cpu_python"] = str(target_python)
+    config["build"] = build_id
+    _save_config(config)
+
+    if target_python.resolve() != Path(sys.executable).resolve():
+        try:
+            subprocess.Popen(
+                [
+                    str(target_python),
+                    str(APP_DIR / "qt_ui.py"),
+                    "--build",
+                    build_id,
+                ],
+                cwd=str(APP_DIR),
+            )
+        except OSError as exc:
+            app = QApplication(sys.argv)
+            QMessageBox.critical(None, "Could not start Lily", str(exc))
+            return 1
+        return 0
+
+    ACTIVE_BUILD_ID = build_id
     app = QApplication(sys.argv)
     app.setApplicationName("Lily")
     backend = LilyBackend()

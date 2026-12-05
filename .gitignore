@@ -12,6 +12,8 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+/builds/*/.venv/
+/builds/vulkan/.ready
 
 # Build output
 /.dist/
